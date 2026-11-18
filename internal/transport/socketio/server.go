@@ -4,6 +4,7 @@ package socketio
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -1015,15 +1016,39 @@ func (s *Server) setupHandlers() {
 
 		client.On("setDsdMode", func(args ...any) {
 			log.Info().Str("id", clientID).Interface("args", args).Msg("setDsdMode requested")
+
+			// A malformed payload used to `return` silently here. From the
+			// client's side that is indistinguishable from a hung backend:
+			// the journal shows the request and then nothing, while
+			// getDsdMode keeps working, so "reads fine, writes hang" was the
+			// only symptom and it cost a wrong diagnosis. Say what arrived,
+			// and unicast a failure ack carrying the current truth so the
+			// caller can revert its toggle instead of waiting forever.
+			reject := func(reason string, got any) {
+				log.Warn().
+					Str("id", clientID).
+					Str("reason", reason).
+					Str("receivedType", fmt.Sprintf("%T", got)).
+					Interface("received", got).
+					Msg("setDsdMode rejected: malformed payload")
+				truth := s.dsdMode()
+				truth.Success = false
+				truth.Error = reason
+				client.Emit("pushDsdMode", truth)
+			}
+
 			if len(args) == 0 {
+				reject(`setDsdMode expects one argument, an object of the shape {"mode":"native"|"dop"}`, nil)
 				return
 			}
 			m, ok := args[0].(map[string]interface{})
 			if !ok {
+				reject(`setDsdMode expects an object of the shape {"mode":"native"|"dop"}; a bare string is not accepted`, args[0])
 				return
 			}
 			mode, ok := m["mode"].(string)
 			if !ok {
+				reject(`setDsdMode payload is missing a string "mode" field`, m["mode"])
 				return
 			}
 
@@ -1060,15 +1085,35 @@ func (s *Server) setupHandlers() {
 
 		client.On("setMixerMode", func(args ...any) {
 			log.Info().Str("id", clientID).Interface("args", args).Msg("setMixerMode requested")
+
+			// Same silent-return trap as setDsdMode above: name what arrived
+			// and ack the failure with the current truth so the caller can
+			// revert rather than hang.
+			reject := func(reason string, got any) {
+				log.Warn().
+					Str("id", clientID).
+					Str("reason", reason).
+					Str("receivedType", fmt.Sprintf("%T", got)).
+					Interface("received", got).
+					Msg("setMixerMode rejected: malformed payload")
+				truth := s.mixerMode()
+				truth.Success = false
+				truth.Error = reason
+				client.Emit("pushMixerMode", truth)
+			}
+
 			if len(args) == 0 {
+				reject(`setMixerMode expects one argument, an object of the shape {"enabled":true|false}`, nil)
 				return
 			}
 			m, ok := args[0].(map[string]interface{})
 			if !ok {
+				reject(`setMixerMode expects an object of the shape {"enabled":true|false}; a bare boolean is not accepted`, args[0])
 				return
 			}
 			enabled, ok := m["enabled"].(bool)
 			if !ok {
+				reject(`setMixerMode payload is missing a boolean "enabled" field`, m["enabled"])
 				return
 			}
 
@@ -1797,21 +1842,38 @@ func (s *Server) setupHandlers() {
 		// Record a manual track play (for history tracking)
 		client.On("recordTrackPlay", func(args ...any) {
 			log.Debug().Str("id", clientID).Interface("args", args).Msg("recordTrackPlay requested")
+
+			// Fire-and-forget: there is no ack event in the contract for this
+			// one, so a dropped call can only ever surface as a gap in the
+			// play history. Warn-log the reason so that gap is explainable.
+			drop := func(reason string, got any) {
+				log.Warn().
+					Str("id", clientID).
+					Str("reason", reason).
+					Str("receivedType", fmt.Sprintf("%T", got)).
+					Interface("received", got).
+					Msg("recordTrackPlay dropped: play not recorded")
+			}
+
 			if s.localMusicService == nil {
+				drop("local music service not available", nil)
 				return
 			}
 
 			if len(args) == 0 {
+				drop(`recordTrackPlay expects one argument, an object carrying at least {"uri":"..."}`, nil)
 				return
 			}
 
 			data, ok := args[0].(map[string]interface{})
 			if !ok {
+				drop(`recordTrackPlay expects an object payload carrying at least {"uri":"..."}`, args[0])
 				return
 			}
 
 			uri := getString(data, "uri")
 			if uri == "" {
+				drop(`recordTrackPlay payload has an empty or missing "uri"`, data["uri"])
 				return
 			}
 
