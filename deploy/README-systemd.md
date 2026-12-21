@@ -201,3 +201,85 @@ while True:
     b=array.array('i',[0]); fcntl.ioctl(f,termios.FIONREAD,b,True); print(b[0]); time.sleep(1)"
 sudo journalctl -u mpd -f | grep "too slow"
 ```
+
+---
+
+## The LCD kiosk and its watchdog
+
+The kiosk is **not** a systemd unit. `getty@tty1` autologins `eduardo`, and
+`~/.bash_profile` `exec`s `/usr/local/bin/stellar-kiosk.sh` when `$(tty)` is
+`/dev/tty1`. That script waits (max 60 s) for the backend's socket.io endpoint,
+then `exec`s `cage -- chromium-browser --kiosk … http://localhost:3000`.
+
+Install it from `deploy/stellar-kiosk.sh`:
+
+```bash
+sudo install -m 0755 deploy/stellar-kiosk.sh /usr/local/bin/stellar-kiosk.sh
+```
+
+Because it runs from a tty session and not a unit, **nothing it or Chromium
+prints reaches the journal.** The script therefore redirects its own stdout and
+stderr (which cage and Chromium inherit) to `~/stellar-kiosk.log`, self-trimmed
+at 2 MB. That file is where Chromium's GPU/EGL errors land; `journalctl` will
+never show them.
+
+### Recovering a black kiosk
+
+`stellar-kiosk-watchdog.timer` fires `stellar-kiosk-watchdog.py` every 30 s
+(first run at `OnBootSec=45s`). It inspects the live page over CDP on
+`127.0.0.1:9222` and takes one of two actions:
+
+| Page state | Action |
+|---|---|
+| URL is `""`, `about:blank`, or `chrome-error://…` | `Page.navigate` to `$KIOSK_URL` |
+| URL fine but `window.__stellarHeartbeat` older than `$STALE_MS` | `Page.reload` |
+| URL fine, heartbeat fresh or absent | nothing |
+
+**`KIOSK_URL` must match the URL in `stellar-kiosk.sh`.** It defaults to
+`http://localhost:3000` and the unit sets it explicitly.
+
+The navigate-vs-reload split is load-bearing. On 2026-12-21 the kiosk came up
+after a power cycle with a Chromium startup tab whose navigation never
+committed: `Page.getNavigationHistory` held a single entry with `url: ""` and
+`location.href === "about:blank"`, while cage, Chromium, MPD and the backend
+were all healthy and `/ready` returned 200. The watchdog detected it correctly
+and issued `Page.reload` — which is a **no-op against a tab that has never
+committed a navigation**. It logged `Page.reload issued` every 30 s for 7 h 45 m
+and the panel stayed black the whole time. A single `Page.navigate` restored it
+instantly.
+
+Triaging a black panel, in order:
+
+```bash
+# 1. Is the page actually loaded? An empty url is the failure above.
+curl -s localhost:9222/json/list | python3 -c \
+  'import sys,json;[print(repr(t["url"]),repr(t["title"])) for t in json.load(sys.stdin)]'
+
+# 2. Is the compositor painting? ~3.5 KB == a solid fill; a real frame is ~400 KB.
+#    grim captures the COMPOSITOR; a CDP screenshot captures only the page.
+XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 grim /tmp/k.png
+
+# 3. Is the output even enabled?
+XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 wlr-randr
+
+# 4. Chromium's own stderr — not in the journal.
+tail -50 ~/stellar-kiosk.log
+
+# 5. Force a watchdog pass now rather than waiting for the timer.
+sudo systemctl start stellar-kiosk-watchdog.service
+journalctl -u stellar-kiosk-watchdog.service -n 20
+```
+
+### Timestamps in early-boot logs are wrong, and it matters
+
+The Pi 5 has no RTC battery, so `fake-hwclock` restores the clock from the last
+shutdown and `systemd-timesyncd` corrects it ~45 s into the boot. Every journal
+entry before that correction carries the **previous shutdown's** timestamp. A
+`journalctl --since "<today's boot time>"` therefore silently hides the entire
+early boot, including every kiosk and compositor message. Use
+`journalctl -b <boot-id>` and read from the top instead, and expect
+`journalctl --list-boots` to show this boot starting days ago.
+
+This was tested as a cause of the blank kiosk and **ruled out**: a deliberate
+boot with the clock set two days back, jumping forward mid-startup, brought the
+kiosk up normally.

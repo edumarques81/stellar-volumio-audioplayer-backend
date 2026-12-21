@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Stellar kiosk watchdog.
 
-Detects a stuck/white-screened Chromium kiosk and reloads it via the Chrome
+Detects a stuck/white-screened Chromium kiosk and recovers it via the Chrome
 DevTools Protocol (CDP). Runs periodically from a systemd timer.
 
 Health signal: the frontend bumps `window.__stellarHeartbeat` (epoch-ms) on
 every animation frame (see Volumio2-UI/src/lib/kioskHeartbeat.ts). A frozen or
-crashed renderer stops updating it. We read it over CDP and reload when:
-  * the active page URL is about:blank or a chrome-error:// interstitial
-    (failed load — e.g. backend wasn't up yet), OR
-  * the heartbeat exists but is older than STALE_MS (renderer frozen).
+crashed renderer stops updating it. We read it over CDP and act when:
+  * the active page URL is empty, about:blank, or a chrome-error://
+    interstitial (failed or never-started load — e.g. the backend wasn't up
+    yet, or Chromium's startup navigation was aborted). Recovery here is
+    Page.navigate to KIOSK_URL, NOT Page.reload: a tab that never committed a
+    navigation has nothing to reload, so Page.reload is a silent no-op against
+    it. That bug let the kiosk sit black for hours on 2026-12-21 while the
+    watchdog logged "Page.reload issued" every 30s and changed nothing.
+  * the heartbeat exists but is older than STALE_MS (renderer frozen). The
+    page URL is good here, so recovery is Page.reload.
 
 Deliberately conservative: if the heartbeat is ABSENT (older frontend, or the
 page hasn't run JS yet) we do NOT reload on that basis alone — only the URL
@@ -21,7 +27,9 @@ Pi needs no pip packages.
 
 Env overrides:
   CDP_HOST (default 127.0.0.1), CDP_PORT (default 9222),
-  STALE_MS (default 60000), CDP_TIMEOUT_S (default 5).
+  STALE_MS (default 60000), CDP_TIMEOUT_S (default 5),
+  KIOSK_URL (default http://localhost:3000) — must match the URL
+  stellar-kiosk.sh hands to Chromium.
 """
 
 import base64
@@ -37,6 +45,7 @@ CDP_HOST = os.environ.get("CDP_HOST", "127.0.0.1")
 CDP_PORT = int(os.environ.get("CDP_PORT", "9222"))
 STALE_MS = int(os.environ.get("STALE_MS", "60000"))
 TIMEOUT_S = float(os.environ.get("CDP_TIMEOUT_S", "5"))
+KIOSK_URL = os.environ.get("KIOSK_URL", "http://localhost:3000")
 
 
 def log(msg):
@@ -159,11 +168,14 @@ class CDPSocket:
             pass
 
 
-def needs_reload(target, ws):
+def decide_action(target, ws):
+    """Return "navigate", "reload", or None for a healthy page."""
     url = str(target.get("url", ""))
     if url.startswith("chrome-error://") or url in ("about:blank", ""):
-        log(f"page URL indicates failed load ({url!r}) -> reload")
-        return True
+        # Not reload: such a tab has no committed navigation to repeat, so
+        # Page.reload does nothing at all. Drive it to the kiosk URL instead.
+        log(f"page URL indicates failed/absent load ({url!r}) -> navigate {KIOSK_URL}")
+        return "navigate"
 
     resp = ws.call(
         "Runtime.evaluate",
@@ -179,15 +191,15 @@ def needs_reload(target, ws):
     if hb <= 0:
         # No heartbeat exposed — don't reload on this basis (avoid loops).
         log("no heartbeat exposed; URL healthy -> no action")
-        return False
+        return None
 
     now_ms = int(time.time() * 1000)
     age = now_ms - hb
     if age > STALE_MS:
         log(f"heartbeat stale ({age} ms > {STALE_MS} ms) -> reload")
-        return True
+        return "reload"
     log(f"heartbeat fresh ({age} ms) -> healthy")
-    return False
+    return None
 
 
 def main():
@@ -205,7 +217,11 @@ def main():
     ws = None
     try:
         ws = CDPSocket(target["webSocketDebuggerUrl"])
-        if needs_reload(target, ws):
+        action = decide_action(target, ws)
+        if action == "navigate":
+            ws.call("Page.navigate", {"url": KIOSK_URL})
+            log(f"Page.navigate -> {KIOSK_URL} issued")
+        elif action == "reload":
             ws.call("Page.reload", {"ignoreCache": True})
             log("Page.reload issued")
     except Exception as e:  # noqa: BLE001 - never crash the timer

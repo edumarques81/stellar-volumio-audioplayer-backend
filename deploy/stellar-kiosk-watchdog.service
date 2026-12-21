@@ -1,8 +1,10 @@
-# Stellar kiosk watchdog — reloads a stuck/white-screened Chromium kiosk via CDP.
+# Stellar kiosk watchdog — recovers a stuck/blank/white-screened Chromium kiosk
+# via CDP (Page.navigate for a page that never loaded, Page.reload for a frozen
+# renderer).
 # Oneshot fired by stellar-kiosk-watchdog.timer. Runs as the kiosk user so it
 # can reach the localhost-only CDP port (9222) that stellar-kiosk.sh exposes.
 [Unit]
-Description=Stellar kiosk watchdog (CDP heartbeat check + reload)
+Description=Stellar kiosk watchdog (CDP heartbeat check + recover)
 After=stellar-backend.service
 
 [Service]
@@ -16,3 +18,6 @@ ExecStart=/usr/bin/python3 /home/eduardo/stellar-backend/deploy/stellar-kiosk-wa
 Environment=STALE_MS=60000
 Environment=CDP_HOST=127.0.0.1
 Environment=CDP_PORT=9222
+# KIOSK_URL must match the URL stellar-kiosk.sh hands to Chromium — it is what
+# the watchdog navigates to when the page never committed a load.
+Environment=KIOSK_URL=http://localhost:3000
